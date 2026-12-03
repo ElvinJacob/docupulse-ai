@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DocuPulse AI — Hybrid RAG &amp; SQL Analytics Workspace</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-200 min-h-screen font-sans antialiased">
+  <div id="root"></div>
+
+  <script>
+    const { useState, useEffect, useMemo, useCallback } = React;
+    const h = React.createElement;
+
+    /**
+     * Custom React hook: debounces input and aborts stale in-flight fetches
+     * via AbortController inside useEffect cleanup (prevents race conditions).
+     */
+    function useDebouncedDocumentSearch(query, delay = 300) {
+      const [documents, setDocuments] = useState([]);
+      const [loading, setLoading] = useState(false);
+
+      const refresh = useCallback(async (signal) => {
+        setLoading(true);
+        try {
+          const res = await fetch(`/api/v1/documents?q=${encodeURIComponent(query)}`, { signal });
+          if (res.ok) {
+            const data = await res.json();
+            setDocuments(data);
+          }
+        } catch (err) {
+          if (err.name !== "AbortError") console.error("Search failed:", err);
+        } finally {
+          setLoading(false);
+        }
+      }, [query]);
+
+      useEffect(() => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => refresh(controller.signal), query ? delay : 0);
+        return () => {
+          clearTimeout(timer);
+          controller.abort();
+        };
+      }, [query, delay, refresh]);
+
+      return { documents, loading, refresh };
+    }
+
+    function App() {
+      const [searchQuery, setSearchQuery] = useState("");
+      const [selectedCategory, setSelectedCategory] = useState("All");
+      const { documents, loading: docsLoading, refresh: refreshDocs } = useDebouncedDocumentSearch(searchQuery, 300);
+
+      // RAG Question Answering state
+      const [question, setQuestion] = useState("How does FastAPI handle async def vs blocking calls?");
+      const [ragResult, setRagResult] = useState(null);
+      const [asking, setAsking] = useState(false);
+
+      // Analytics state
+      const [analytics, setAnalytics] = useState(null);
+
+      // Document Ingestion state
+      const [title, setTitle] = useState("");
+      const [category, setCategory] = useState("Backend");
+      const [content, setContent] = useState("");
+      const [savingDoc, setSavingDoc] = useState(false);
+      const [statusMsg, setStatusMsg] = useState("");
+
+      const fetchAnalytics = useCallback(async () => {
+        try {
+          const res = await fetch("/api/v1/analytics");
+          if (res.ok) setAnalytics(await res.json());
+        } catch (err) {
+          console.error("Analytics error:", err);
+        }
+      }, []);
+
+      useEffect(() => {
+        fetchAnalytics();
+      }, [fetchAnalytics]);
+
+      // useMemo avoids re-filtering documents on unrelated state changes (e.g. typing a question)
+      const filteredDocs = useMemo(() => {
+        if (selectedCategory === "All") return documents;
+        return documents.filter((d) => d.category === selectedCategory);
+      }, [documents, selectedCategory]);
+
+      const categories = useMemo(() => {
+        const set = new Set(documents.map((d) => d.category));
+        return ["All", ...Array.from(set)];
+      }, [documents]);
+
+      async function handleAsk(e) {
+        e.preventDefault();
+        if (!question.trim()) return;
+        setAsking(true);
+        try {
+          const res = await fetch("/api/v1/query", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ user_id: "elvin", question, top_k: 3 }),
+          });
+          if (res.ok) {
+            setRagResult(await res.json());
+            fetchAnalytics();
+          }
+        } finally {
+          setAsking(false);
+        }
+      }
+
+      async function handleIngest(e) {
+        e.preventDefault();
+        if (!title.trim() || content.trim().length < 20) {
+          setStatusMsg("Please enter a title and at least 20 characters of content.");
+          return;
+        }
+        setSavingDoc(true);
+        setStatusMsg("");
+        try {
+          const res = await fetch("/api/v1/documents", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title, category, content }),
+          });
+          if (res.ok) {
+            const created = await res.json();
+            setTitle("");
+            setContent("");
+            setStatusMsg(`Indexed "${created.title}" into ${created.chunk_count} overlapping chunks.`);
+            refreshDocs();
+            fetchAnalytics();
+          } else {
+            const err = await res.json();
+            setStatusMsg(err.detail || "Validation failed.");
+          }
+        } finally {
+          setSavingDoc(false);
+        }
+      }
+
+      return h("div", { className: "max-w-6xl mx-auto px-6 py-10 space-y-8" },
+        // Header
+        h("header", { className: "flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-6" },
+          h("div", null,
+            h("div", { className: "inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-xs font-mono mb-2" },
+              "FastAPI • Pydantic v2 • SQLite Window Functions • Hybrid RAG (BM25 + Cosine RRF)"
+            ),
+            h("h1", { className: "text-3xl font-extrabold text-white tracking-tight" }, "DocuPulse AI"),
+            h("p", { className: "text-sm text-slate-400 mt-1" }, "Document indexing, hybrid BM25 + cosine retrieval, and query analytics.")
+          ),
+          analytics && h("div", { className: "grid grid-cols-3 gap-3 text-center" },
+            h("div", { className: "bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5" },
+              h("div", { className: "text-xl font-bold text-white font-mono" }, analytics.total_documents),
+              h("div", { className: "text-[11px] text-slate-400" }, "Docs")
+            ),
+            h("div", { className: "bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5" },
+              h("div", { className: "text-xl font-bold text-cyan-400 font-mono" }, analytics.total_chunks),
+              h("div", { className: "text-[11px] text-slate-400" }, "Chunks")
+            ),
+            h("div", { className: "bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5" },
+              h("div", { className: "text-xl font-bold text-emerald-400 font-mono" }, `${analytics.avg_latency_ms}ms`),
+              h("div", { className: "text-[11px] text-slate-400" }, "Avg RAG")
+            )
+          )
+        ),
+
+        // Main 2-column grid
+        h("div", { className: "grid grid-cols-1 lg:grid-cols-12 gap-8" },
+
+          // Left Column: Hybrid RAG Query + Citations
+          h("div", { className: "lg:col-span-7 space-y-6" },
+            h("section", { className: "bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-4" },
+              h("h2", { className: "text-lg font-bold text-white" }, "1. Ask Hybrid RAG (BM25 + Cosine + RRF)"),
+              h("form", { onSubmit: handleAsk, className: "flex gap-2" },
+                h("input", {
+                  type: "text",
+                  value: question,
+                  onChange: (e) => setQuestion(e.target.value),
+                  placeholder: "Ask about FastAPI, React AbortController, or RAG...",
+                  className: "flex-1 bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-cyan-500"
+                }),
+                h("button", {
+                  type: "submit",
+                  disabled: asking,
+                  className: "px-5 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-semibold transition-colors disabled:opacity-50"
+                }, asking ? "Searching..." : "Query")
+              ),
+              ragResult && h("div", { className: "space-y-4 pt-2" },
+                h("div", { className: `p-4 rounded-xl border ${ragResult.grounded ? "bg-emerald-950/30 border-emerald-500/30" : "bg-amber-950/30 border-amber-500/30"}` },
+                  h("div", { className: "flex items-center justify-between text-xs font-mono mb-2" },
+                    h("span", { className: ragResult.grounded ? "text-emerald-400 font-bold" : "text-amber-400 font-bold" },
+                      ragResult.grounded ? "GROUNDED ANSWER" : "NO MATCHING EVIDENCE (GUARDRAIL)"
+                    ),
+                    h("span", { className: "text-slate-400" }, `${ragResult.latency_ms} ms`)
+                  ),
+                  h("p", { className: "text-sm text-slate-200 leading-relaxed" }, ragResult.answer)
+                ),
+                ragResult.citations.length > 0 && h("div", { className: "space-y-2" },
+                  h("div", { className: "text-xs font-mono text-slate-400 uppercase" }, "Retrieved Citations (Ranked by RRF)"),
+                  ragResult.citations.map((c) =>
+                    h("div", { key: c.chunk_id, className: "p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5" },
+                      h("div", { className: "flex items-center justify-between" },
+                        h("span", { className: "font-semibold text-cyan-300" }, c.document_title),
+                        h("span", { className: "font-mono text-[11px] text-slate-400" },
+                          `BM25: ${c.bm25_score} | Cos: ${c.cosine_score} | RRF: ${c.rrf_score}`
+                        )
+                      ),
+                      h("p", { className: "text-slate-300" }, c.snippet)
+                    )
+                  )
+                )
+              )
+            ),
+
+            // Document Ingestion Form
+            h("section", { className: "bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-4" },
+              h("h2", { className: "text-lg font-bold text-white" }, "2. Ingest New Document (Auto-Chunked)"),
+              h("form", { onSubmit: handleIngest, className: "space-y-3" },
+                h("div", { className: "grid grid-cols-1 sm:grid-cols-3 gap-3" },
+                  h("input", {
+                    type: "text",
+                    value: title,
+                    onChange: (e) => setTitle(e.target.value),
+                    placeholder: "Document title...",
+                    className: "sm:col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  }),
+                  h("select", {
+                    value: category,
+                    onChange: (e) => setCategory(e.target.value),
+                    className: "bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  },
+                    h("option", { value: "Backend" }, "Backend"),
+                    h("option", { value: "Frontend" }, "Frontend"),
+                    h("option", { value: "AI" }, "AI"),
+                    h("option", { value: "Database" }, "Database")
+                  )
+                ),
+                h("textarea", {
+                  rows: 3,
+                  value: content,
+                  onChange: (e) => setContent(e.target.value),
+                  placeholder: "Paste technical notes (20+ chars) to split into overlapping RAG chunks...",
+                  className: "w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+                }),
+                h("div", { className: "flex items-center justify-between gap-4" },
+                  h("span", { className: "text-xs text-emerald-400 font-mono" }, statusMsg),
+                  h("button", {
+                    type: "submit",
+                    disabled: savingDoc,
+                    className: "px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition-colors"
+                  }, savingDoc ? "Indexing..." : "Ingest & Chunk")
+                )
+              )
+            )
+          ),
+
+          // Right Column: Debounced Search + SQL Window Analytics
+          h("div", { className: "lg:col-span-5 space-y-6" },
+            h("section", { className: "bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-4" },
+              h("div", { className: "flex items-center justify-between" },
+                h("h2", { className: "text-lg font-bold text-white" }, "3. Debounced Search"),
+                docsLoading && h("span", { className: "text-xs font-mono text-cyan-400" }, "fetching...")
+              ),
+              h("input", {
+                type: "text",
+                value: searchQuery,
+                onChange: (e) => setSearchQuery(e.target.value),
+                placeholder: "Filter docs (300ms debounce + AbortController)...",
+                className: "w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white focus:outline-none focus:border-cyan-500"
+              }),
+              h("div", { className: "flex flex-wrap gap-1.5" },
+                categories.map((cat) =>
+                  h("button", {
+                    key: cat,
+                    onClick: () => setSelectedCategory(cat),
+                    className: `px-2.5 py-1 rounded-lg text-xs font-mono transition-colors ${selectedCategory === cat ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40" : "bg-slate-950 text-slate-400 border border-slate-800"}`
+                  }, cat)
+                )
+              ),
+              h("div", { className: "space-y-2 max-h-60 overflow-y-auto" },
+                filteredDocs.map((doc) =>
+                  h("div", { key: doc.id, className: "p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between" },
+                    h("div", null,
+                      h("div", { className: "text-sm font-semibold text-white" }, doc.title),
+                      h("div", { className: "text-[11px] text-slate-400 font-mono" }, `${doc.category} • ${doc.chunk_count} chunks`)
+                    ),
+                    h("span", { className: "text-[11px] font-mono text-slate-500" }, `#${doc.id}`)
+                  )
+                )
+              )
+            ),
+
+            // SQL DENSE_RANK() Analytics
+            analytics && h("section", { className: "bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-3" },
+              h("h2", { className: "text-lg font-bold text-white" }, "4. SQL DENSE_RANK() Analytics"),
+              h("p", { className: "text-xs text-slate-400" }, "Ranked per category using SQLite window functions and composite-indexed query logs."),
+              h("div", { className: "space-y-2" },
+                analytics.top_documents.map((item) =>
+                  h("div", { key: item.document_id, className: "p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs" },
+                    h("div", null,
+                      h("div", { className: "font-semibold text-white" }, item.title),
+                      h("div", { className: "text-[11px] text-slate-400 font-mono" }, `${item.category} • Rank #${item.rank_in_category}`)
+                    ),
+                    h("span", { className: "px-2.5 py-1 rounded-lg bg-indigo-500/15 text-indigo-300 font-mono font-bold" },
+                      `${item.hit_count} hits`
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(h(App));
+  </script>
+</body>
+</html>
